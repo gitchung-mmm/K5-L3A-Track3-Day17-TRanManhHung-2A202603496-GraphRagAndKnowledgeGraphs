@@ -154,21 +154,29 @@ def textualize(g, question: str, nodes: set[str], edges: list[tuple]) -> tuple[s
 
     ret = get_retriever()
     bm_scores = ret.bm25.scores(tokenize(question))
-    best_chunk_by_slug: dict[str, tuple[float, dict]] = {}
+    chunks_by_slug: dict[str, list[tuple[float, dict]]] = {}
     for idx, ch in enumerate(ret.chunks):
         s = ch["slug"]
-        if s not in reached_slugs:
-            continue
-        sc = bm_scores[idx]
-        if s not in best_chunk_by_slug or sc > best_chunk_by_slug[s][0]:
-            best_chunk_by_slug[s] = (sc, ch)
+        if s in reached_slugs:
+            chunks_by_slug.setdefault(s, []).append((bm_scores[idx], ch))
+
+    for s in chunks_by_slug:
+        chunks_by_slug[s].sort(key=lambda x: -x[0])
 
     ranked_slugs = sorted(
         reached_slugs,
-        key=lambda s: (-cite_counts.get(s, 0), -(best_chunk_by_slug[s][0] if s in best_chunk_by_slug else 0.0), s),
+        key=lambda s: (
+            -(cite_counts.get(s, 0) + (chunks_by_slug[s][0][0] if s in chunks_by_slug else 0.0)),
+            s,
+        ),
     )[:MAX_PAGES]
 
-    passages = [f"[{s}] {best_chunk_by_slug[s][1]['text']}" for s in ranked_slugs if s in best_chunk_by_slug]
+    passages = []
+    for rank, s in enumerate(ranked_slugs):
+        if s in chunks_by_slug:
+            n_take = 2 if cite_counts.get(s, 0) >= 3 else 1
+            for _, ch in chunks_by_slug[s][:n_take]:
+                passages.append(f"[{s}] {ch['text']}")
     parts = []
     if fact_lines:
         parts.append("Facts:\n" + "\n".join(fact_lines))
@@ -185,9 +193,9 @@ def answer(question: str, hops: int = 2, hybrid: bool = False) -> dict:
     nodes, edges = expand(g, start, hops)
     context, pages = textualize(g, question, nodes, edges)
     if hybrid:
-        extra = [c for c in get_retriever().search(question, 4) if c["slug"] not in pages]
+        extra = [c for c in get_retriever().search(question, 4) if c["text"] not in context]
         context += "\n\n" + "\n\n".join(f"[{c['slug']}] {c['text']}" for c in extra)
-        pages += list(dict.fromkeys(c["slug"] for c in extra))
+        pages = list(dict.fromkeys(pages + [c["slug"] for c in extra]))
     return {"answer": generate(question, context), "pages": pages, "seeds": start[:10],
             "subgraph": {"nodes": len(nodes), "edges": len(edges)},
             "context_tokens": llm.approx_tokens(context)}
